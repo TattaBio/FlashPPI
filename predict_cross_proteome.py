@@ -5,10 +5,7 @@ FlashPPI: Cross-Proteome PPI Screening
 Predicts protein-protein interactions between two proteomes (host and viral).
 
 Viral proteins are queries; host proteins are keys.
-For each viral protein, candidates are retrieved from a combined key space of
-host + viral proteins (excluding self-hits). This lets us determine whether the
-best match for a viral protein is a host protein (cross-organism interaction) or
-another viral protein (within-organism match), reported as `host_is_best_contact`.
+For each viral protein, all host candidates above the score threshold are reported.
 
 Usage:
   python predict_cross_proteome.py \\
@@ -17,7 +14,6 @@ Usage:
     --output predictions.csv
 """
 import argparse
-from collections import defaultdict
 
 import faiss
 import numpy as np
@@ -115,7 +111,7 @@ def main():
         host_sequences, model, tokenizer, device, args.batch_size, args.max_len,
         desc="Encoding host",
     )
-    viral_q_embeds, viral_k_embeds, viral_residues = encode_proteome(
+    viral_q_embeds, _, viral_residues = encode_proteome(
         viral_sequences, model, tokenizer, device, args.batch_size, args.max_len,
         desc="Encoding viral",
     )
@@ -123,70 +119,50 @@ def main():
     n_host = len(host_sequences)
     n_viral = len(viral_sequences)
 
-    # Build combined key space with host and viral keys.
-    # Searching viral queries against this unified space lets us determine whether a viral
-    # protein's best match is a host protein (cross-organism) or another viral protein
-    # (within-organism), reported as `host_is_best_contact`.
-    combined_k_embeds = np.concatenate([host_k_embeds, viral_k_embeds], axis=0)
+    print(f"\nFAISS Retrieval (key space: {n_host} host proteins)...")
+    index = faiss.IndexFlatIP(host_k_embeds.shape[1])
+    index.add(host_k_embeds)
 
-    print(f"\nFAISS Retrieval (combined key space: {n_host} host + {n_viral} viral = {len(combined_k_embeds)})...")
-    index = faiss.IndexFlatIP(combined_k_embeds.shape[1])
-    index.add(combined_k_embeds)
-
-    search_k = min(args.stage1_top_k + 1, len(combined_k_embeds))
+    search_k = min(args.stage1_top_k, n_host)
     _, I = index.search(viral_q_embeds, k=search_k)
 
-    # Build inference tasks, skipping self-hits (viral protein q_idx → combined index n_host + q_idx)
-    inference_tasks = []  # (viral_idx, combined_idx, is_host)
+    # Build inference tasks, skipping self-hits (viral protein that also appears as a host key)
+    inference_tasks = []  # (viral_idx, host_idx)
     for q_idx in range(n_viral):
         for c_idx in I[q_idx]:
-            if c_idx < 0 or c_idx == n_host + q_idx:
+            if c_idx < 0 or viral_ids[q_idx] == host_ids[c_idx]:
                 continue
-            inference_tasks.append((q_idx, int(c_idx), c_idx < n_host))
+            inference_tasks.append((q_idx, int(c_idx)))
 
     print(f"Found {len(inference_tasks)} candidate pairs. Starting contact prediction...")
 
     # Stage 2: Fine-grained contact prediction
-    combined_residues = host_residues + viral_residues
-
-    raw_predictions = []  # (viral_idx, combined_idx, contact_score, is_host)
+    raw_predictions = []  # (viral_idx, host_idx, contact_score)
 
     with torch.no_grad(), torch.autocast(device, dtype=torch.float16):
         for i in tqdm(range(0, len(inference_tasks), args.batch_size),
                       desc="Contact prediction", unit="batch"):
             batch = inference_tasks[i : i + args.batch_size]
 
-            pad_q = pad_sequence([viral_residues[q].to(device) for q, _, _ in batch], batch_first=True)
-            pad_c = pad_sequence([combined_residues[c].to(device) for _, c, _ in batch], batch_first=True)
+            pad_q = pad_sequence([viral_residues[q].to(device) for q, _ in batch], batch_first=True)
+            pad_c = pad_sequence([host_residues[c].to(device) for _, c in batch], batch_first=True)
             mask_q = (pad_q.abs().sum(dim=-1) != 0).long()
             mask_c = (pad_c.abs().sum(dim=-1) != 0).long()
 
             logits, _ = model.predict_contacts(pad_q, pad_c, mask_q, mask_c)
             scores = torch.sigmoid(logits).view(logits.size(0), -1).max(dim=-1).values.cpu().numpy()
 
-            for k, (q_idx, c_idx, is_host) in enumerate(batch):
-                raw_predictions.append((q_idx, c_idx, float(scores[k]), is_host))
-
-    # Group by viral protein: pick best host match, annotate host_is_best_contact
-    query_predictions = defaultdict(list)
-    for q_idx, c_idx, score, is_host in raw_predictions:
-        query_predictions[q_idx].append((c_idx, score, is_host))
+            for k, (q_idx, c_idx) in enumerate(batch):
+                raw_predictions.append((q_idx, c_idx, float(scores[k])))
 
     results = []
-    for q_idx, preds in query_predictions.items():
-        host_preds = [(c, s) for c, s, h in preds if h]
-        if not host_preds:
-            continue
-        best_host_c_idx, best_host_score = max(host_preds, key=lambda x: x[1])
-        if best_host_score <= args.threshold:
-            continue
-        host_is_best_contact = max(preds, key=lambda x: x[1])[2]
-        results.append({
-            "viral_id": viral_ids[q_idx],
-            "host_id": host_ids[best_host_c_idx],
-            "contact_score": best_host_score,
-            "host_is_best_contact": host_is_best_contact,
-        })
+    for q_idx, c_idx, score in raw_predictions:
+        if score > args.threshold:
+            results.append({
+                "viral_id": viral_ids[q_idx],
+                "host_id": host_ids[c_idx],
+                "contact_score": score,
+            })
 
     df = pd.DataFrame(results)
     if not df.empty:
